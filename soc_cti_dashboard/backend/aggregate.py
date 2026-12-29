@@ -17,16 +17,21 @@ Corroboration requires all of:
 * a genuinely different source name; and
 * a different link domain, so two Google News mirrors of one article (or a feed
   and its own fallback mirror) cannot corroborate each other.
+
+Leak-site cards are the exception to the event key: their titles are mostly
+boilerplate, so they need the same victim, group and date instead.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import re
 from collections import defaultdict
 from typing import Any, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .collectors.ransom import _ransom_match, _victim_domain
 from .database import apply_aggregation, items_for_aggregation
 from .ops import explain_priority
 from .priority import assign_priority, assign_verification
@@ -187,6 +192,36 @@ def _same_publisher_family(a: str, b: str) -> bool:
     return len(shorter) >= 8 and shorter in longer
 
 
+def _listing(item: dict[str, Any]) -> dict[str, Any]:
+    """The victim, group and date behind a leak-site card."""
+    try:
+        raw = json.loads(item.get("raw_json") or "{}")
+    except json.JSONDecodeError:
+        raw = {}
+    return {
+        "victim": raw.get("victim"),
+        "group": raw.get("group"),
+        "discovered": item.get("date_added"),
+        "published": item.get("published_at"),
+        "domain": _victim_domain(str(raw.get("website") or "")),
+    }
+
+
+def _same_listing(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Same victim, group and date, by the dual-source spec in collectors/ransom.
+
+    _ransom_match() is not given the website: a shared domain would pass it on
+    its own. The domain only stands in for the victim name here, so group and
+    date are still checked.
+    """
+    x, y = _listing(a), _listing(b)
+    if x["domain"] and x["domain"] == y["domain"]:
+        x["victim"] = y["victim"] = x["domain"]
+    x.pop("domain")
+    y.pop("domain")
+    return _ransom_match(x, y) is not None
+
+
 def _independent(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Two items corroborate only if they are really separate reports."""
     if a.get("id") == b.get("id"):
@@ -200,6 +235,8 @@ def _independent(a: dict[str, Any], b: dict[str, Any]) -> bool:
     da, db_ = link_domain(a.get("url") or ""), link_domain(b.get("url") or "")
     if da and db_ and da == db_:
         return False
+    if "leak-site" in (a.get("tags") or []) or "leak-site" in (b.get("tags") or []):
+        return _same_listing(a, b)
     return True
 
 
