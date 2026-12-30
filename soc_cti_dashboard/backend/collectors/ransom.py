@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from datetime import date as _date, datetime
 from difflib import SequenceMatcher
 from typing import Any
@@ -168,6 +169,20 @@ def _victim_day(*values: str) -> _date | None:
     return None
 
 
+def _exact_name(value: str) -> str:
+    """A victim name for equality only: case, punctuation and legal form dropped.
+
+    Unlike _victim_name_key() it keeps every script. That one erases Korean or
+    Cyrillic, which would make unrelated victims "identical".
+    """
+    text = unicodedata.normalize("NFKC", value or "").casefold()
+    words = "".join(
+        c if unicodedata.category(c)[0] in "LMN" else " " for c in text
+    ).split()
+    name = "".join(w for w in words if w not in _LEGAL_SUFFIXES)
+    return _CJK_LEGAL_SUFFIX_RE.sub("", name)
+
+
 def _ransom_match(
     live: dict[str, Any],
     look: dict[str, Any],
@@ -183,7 +198,7 @@ def _ransom_match(
       B. name_sim ≥ 0.85 AND group_sim ≥ 0.90 (or alias) AND date gap ≤ window.
 
     Window defaults to 7 days; callers must not exceed MAX_DAY_GAP (14).
-    Short/generic names (< 5 normalised chars) cannot pass path B alone.
+    Short/generic names (< 5 normalised chars) pass path B only when identical.
     """
     gap = min(max(1, max_day_gap), MAX_DAY_GAP)
 
@@ -198,18 +213,21 @@ def _ransom_match(
     if live_domain and live_domain == look_domain:
         return f"domain={live_domain}"
 
-    live_name = _victim_name_key(
-        str(live.get("post_title") or live.get("victim") or "")
+    live_victim = str(live.get("post_title") or live.get("victim") or "")
+    look_victim = str(
+        look.get("post_title") or look.get("title") or look.get("victim") or ""
     )
-    look_name = _victim_name_key(
-        str(look.get("post_title") or look.get("title") or look.get("victim") or "")
-    )
-    if not live_name or not look_name or len(live_name) < 5 or len(look_name) < 5:
-        return None
-
-    name_sim = _similarity(live_name, look_name)
-    if name_sim < NAME_SIM_THRESHOLD:
-        return None
+    exact = _exact_name(live_victim)
+    if exact and exact == _exact_name(look_victim):
+        name_sim = 1.0  # an identical name needs no minimum length
+    else:
+        live_name = _victim_name_key(live_victim)
+        look_name = _victim_name_key(look_victim)
+        if len(live_name) < 5 or len(look_name) < 5:
+            return None
+        name_sim = _similarity(live_name, look_name)
+        if name_sim < NAME_SIM_THRESHOLD:
+            return None
 
     live_group = _group_key(str(live.get("group_name") or live.get("group") or ""))
     look_group = _group_key(str(look.get("group_name") or look.get("group") or ""))
@@ -241,6 +259,46 @@ def _ransom_match(
     )
 
 
+_TW_BADGE_RE = re.compile(
+    r"🇹🇼 (?:台灣電子／半導體|TW Electronics/Semi|台灣|Taiwan)｜"
+)
+
+
+def _is_taiwan_country(country: str) -> bool:
+    c = (country or "").strip().lower()
+    return c in ("tw", "twn") or "taiwan" in c
+
+
+def with_tw_badge(
+    title: str, *, industry: bool, country: str = "", english: bool = False
+) -> str:
+    """Put the one Taiwan badge a leak-site title should carry, before the 🔐.
+
+    Watchlist hits are electronics/semiconductor. A TW country field on its
+    own only says the victim is in Taiwan.
+    """
+    bare = _TW_BADGE_RE.sub("", title or "")
+    if industry:
+        label = "TW Electronics/Semi" if english else "台灣電子／半導體"
+    elif _is_taiwan_country(country):
+        label = "Taiwan" if english else "台灣"
+    else:
+        return bare
+    return bare.replace("🔐", f"🇹🇼 {label}｜🔐", 1)
+
+
+def victim_tw_identity(
+    victim: str, website: str = ""
+) -> tuple[bool, list[dict[str, str]]]:
+    """Whether a victim is Taiwan electronics/semi, and which watchlist names.
+
+    Never the description: leak sites pad it with the victim's customers and
+    rivals, so naming TSMC there says nothing about who was hit.
+    """
+    entities = enrich_flags(victim, "", website, "")["tw_entities"]
+    return bool(entities), entities
+
+
 async def _upsert_ransom_victim_item(
     *,
     source_id: str,
@@ -263,14 +321,10 @@ async def _upsert_ransom_victim_item(
     blob_parts = [victim, group, description, country, website, activity]
     flags = enrich_flags(victim, " ".join(blob_parts), website, "")
     is_ransom = True  # victim listing from ransomware tracker
-    is_tw = flags["is_tw_industry"]
+    is_tw, tw_entities = victim_tw_identity(victim, website)
+    flags = {**flags, "is_tw_industry": is_tw, "tw_entities": tw_entities}
     is_finance = flags["is_finance"]
     is_ms = flags["is_microsoft"]
-    # Country TW is industry-adjacent for Taiwan SOC
-    if (country or "").upper() in ("TW", "TWN") or "taiwan" in (country or "").lower():
-        # keep is_tw only if watchlist hit; still tag country in summary
-        pass
-
     sources = [source_name] + (extra_sources or [])
     source_count = len(sources) if dual_verified else 1
     if dual_verified:
@@ -320,9 +374,8 @@ async def _upsert_ransom_victim_item(
     title_core = f"{victim} — claimed by {group}"
     title_zh = f"🔐 勒索受駭｜{title_core}"
     title_en = f"🔐 Ransom victim｜{title_core}"
-    if is_tw:
-        title_zh = f"🇹🇼 台灣電子／半導體｜{title_zh}"
-        title_en = f"🇹🇼 TW Electronics/Semi｜{title_en}"
+    title_zh = with_tw_badge(title_zh, industry=is_tw, country=country)
+    title_en = with_tw_badge(title_en, industry=is_tw, country=country, english=True)
     if is_finance:
         title_zh = f"💰 金融相關｜{title_zh}"
         title_en = f"💰 Finance｜{title_en}"
@@ -524,7 +577,7 @@ async def collect_ransomware_live(max_items: int | None = None) -> int:
                 group=str(group),
                 description=str(row.get("description") or "")[:900],
                 country=str(row.get("country") or ""),
-                website=str(row.get("website") or ""),
+                website=str(row.get("website") or row.get("domain") or ""),
                 activity=str(row.get("activity") or row.get("sector") or ""),
                 discovered=str(row.get("discovered") or ""),
                 published=str(row.get("published") or row.get("attackdate") or ""),
@@ -674,6 +727,7 @@ async def dual_source_ransom_trackers() -> int:
     t0 = time.perf_counter()
     elevated = 0
     try:
+        failures: dict[str, str] = {}  # tracker -> why it could not be fetched
         async with await _client() as client:
             rl_rows: list[dict] = []
             try:
@@ -681,13 +735,16 @@ async def dual_source_ransom_trackers() -> int:
                     RANSOMLOOK_RECENT_URL,
                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
                 )
-                if r.status_code == 200:
-                    p = r.json()
-                    rl_rows = p if isinstance(p, list) else []
-            except Exception:
-                rl_rows = []
+                p = r.json() if r.status_code == 200 else None
+                if isinstance(p, list):
+                    rl_rows = p
+                else:
+                    failures["RansomLook"] = f"HTTP {r.status_code}, no list"
+            except Exception as e:
+                failures["RansomLook"] = f"{type(e).__name__}: {e}"
 
             live_rows: list[dict] = []
+            live_answered = False
             try:
                 r = await client.get(
                     RANSOMWARE_LIVE_API_V2,
@@ -697,13 +754,17 @@ async def dual_source_ransom_trackers() -> int:
                     r.headers.get("content-type") or ""
                 ):
                     p = r.json()
-                    live_rows = p if isinstance(p, list) else []
-            except Exception:
-                live_rows = []
+                    if isinstance(p, list):
+                        live_rows, live_answered = p, True
+                if not live_answered:
+                    failures["Ransomware.live"] = f"API HTTP {r.status_code}, no list"
+            except Exception as e:
+                failures["Ransomware.live"] = f"API {type(e).__name__}: {e}"
 
         # Candidate buckets: exact domain, else name key for fuzzy pass
         look_by_domain: dict[str, list[dict]] = {}
         look_by_name: dict[str, list[dict]] = {}
+        look_by_exact: dict[str, list[dict]] = {}
         for row in rl_rows[:120]:
             dom = _victim_domain(
                 str(row.get("website") or ""),
@@ -712,9 +773,13 @@ async def dual_source_ransom_trackers() -> int:
             )
             if dom:
                 look_by_domain.setdefault(dom, []).append(row)
-            nm = _victim_name_key(
-                str(row.get("post_title") or row.get("title") or row.get("victim") or "")
+            name = str(
+                row.get("post_title") or row.get("title") or row.get("victim") or ""
             )
+            exact = _exact_name(name)
+            if exact:
+                look_by_exact.setdefault(exact, []).append(row)
+            nm = _victim_name_key(name)
             if len(nm) >= 5:
                 look_by_name.setdefault(nm, []).append(row)
 
@@ -729,16 +794,19 @@ async def dual_source_ransom_trackers() -> int:
                         },
                         timeout=120.0,
                     )
-                    if dr.status_code == 200:
-                        allv = dr.json()
-                        if isinstance(allv, list):
-                            live_rows = sorted(
-                                allv,
-                                key=lambda x: str(x.get("discovered") or ""),
-                                reverse=True,
-                            )[:150]
-            except Exception:
-                live_rows = []
+                    allv = dr.json() if dr.status_code == 200 else None
+                    if isinstance(allv, list):
+                        live_rows = sorted(
+                            allv,
+                            key=lambda x: str(x.get("discovered") or ""),
+                            reverse=True,
+                        )[:150]
+                        failures.pop("Ransomware.live", None)  # the backup served
+                    elif "Ransomware.live" in failures:
+                        failures["Ransomware.live"] += f"; dump HTTP {dr.status_code}"
+            except Exception as e:
+                if "Ransomware.live" in failures:
+                    failures["Ransomware.live"] += f"; dump {type(e).__name__}: {e}"
 
         rejected = 0
         for row in live_rows[:150]:
@@ -752,7 +820,9 @@ async def dual_source_ransom_trackers() -> int:
                     str(row.get("website") or ""), str(row.get("post_url") or "")
                 ),
                 [],
-            ) + look_by_name.get(_victim_name_key(victim), [])
+            ) + look_by_name.get(_victim_name_key(victim), []) + look_by_exact.get(
+                _exact_name(victim), []
+            )
             # Also try other name-bucket keys that share a long prefix (≥4)
             # so 85% similarity can still fire without O(n²) on all rows.
             vn = _victim_name_key(victim)
@@ -788,7 +858,7 @@ async def dual_source_ransom_trackers() -> int:
                 group=group,
                 description=str(row.get("description") or "")[:900],
                 country=str(row.get("country") or ""),
-                website=str(row.get("website") or ""),
+                website=str(row.get("website") or row.get("domain") or ""),
                 activity=str(row.get("activity") or ""),
                 discovered=str(row.get("discovered") or ""),
                 published=str(row.get("published") or ""),
@@ -809,7 +879,8 @@ async def dual_source_ransom_trackers() -> int:
             "ransom_dual_verify",
             "L6",
             "Ransom dual-source (Live∩Look)",
-            ok=True,
+            ok=not failures,
+            error="; ".join(f"{k}: {v}" for k, v in failures.items())[:500] or None,
             count=elevated,
             latency_ms=ms,
             detail=(
