@@ -727,6 +727,7 @@ async def dual_source_ransom_trackers() -> int:
     t0 = time.perf_counter()
     elevated = 0
     try:
+        failures: dict[str, str] = {}  # tracker -> why it could not be fetched
         async with await _client() as client:
             rl_rows: list[dict] = []
             try:
@@ -734,13 +735,16 @@ async def dual_source_ransom_trackers() -> int:
                     RANSOMLOOK_RECENT_URL,
                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
                 )
-                if r.status_code == 200:
-                    p = r.json()
-                    rl_rows = p if isinstance(p, list) else []
-            except Exception:
-                rl_rows = []
+                p = r.json() if r.status_code == 200 else None
+                if isinstance(p, list):
+                    rl_rows = p
+                else:
+                    failures["RansomLook"] = f"HTTP {r.status_code}, no list"
+            except Exception as e:
+                failures["RansomLook"] = f"{type(e).__name__}: {e}"
 
             live_rows: list[dict] = []
+            live_answered = False
             try:
                 r = await client.get(
                     RANSOMWARE_LIVE_API_V2,
@@ -750,9 +754,12 @@ async def dual_source_ransom_trackers() -> int:
                     r.headers.get("content-type") or ""
                 ):
                     p = r.json()
-                    live_rows = p if isinstance(p, list) else []
-            except Exception:
-                live_rows = []
+                    if isinstance(p, list):
+                        live_rows, live_answered = p, True
+                if not live_answered:
+                    failures["Ransomware.live"] = f"API HTTP {r.status_code}, no list"
+            except Exception as e:
+                failures["Ransomware.live"] = f"API {type(e).__name__}: {e}"
 
         # Candidate buckets: exact domain, else name key for fuzzy pass
         look_by_domain: dict[str, list[dict]] = {}
@@ -787,16 +794,19 @@ async def dual_source_ransom_trackers() -> int:
                         },
                         timeout=120.0,
                     )
-                    if dr.status_code == 200:
-                        allv = dr.json()
-                        if isinstance(allv, list):
-                            live_rows = sorted(
-                                allv,
-                                key=lambda x: str(x.get("discovered") or ""),
-                                reverse=True,
-                            )[:150]
-            except Exception:
-                live_rows = []
+                    allv = dr.json() if dr.status_code == 200 else None
+                    if isinstance(allv, list):
+                        live_rows = sorted(
+                            allv,
+                            key=lambda x: str(x.get("discovered") or ""),
+                            reverse=True,
+                        )[:150]
+                        failures.pop("Ransomware.live", None)  # the backup served
+                    elif "Ransomware.live" in failures:
+                        failures["Ransomware.live"] += f"; dump HTTP {dr.status_code}"
+            except Exception as e:
+                if "Ransomware.live" in failures:
+                    failures["Ransomware.live"] += f"; dump {type(e).__name__}: {e}"
 
         rejected = 0
         for row in live_rows[:150]:
@@ -869,7 +879,8 @@ async def dual_source_ransom_trackers() -> int:
             "ransom_dual_verify",
             "L6",
             "Ransom dual-source (Live∩Look)",
-            ok=True,
+            ok=not failures,
+            error="; ".join(f"{k}: {v}" for k, v in failures.items())[:500] or None,
             count=elevated,
             latency_ms=ms,
             detail=(
