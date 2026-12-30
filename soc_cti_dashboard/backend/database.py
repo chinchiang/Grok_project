@@ -330,6 +330,13 @@ def _sync_flag_tag(tags: list, name: str, on: bool) -> list:
     return out
 
 
+_TW_BADGE = re.compile(r"🇹🇼 (?:台灣電子／半導體|TW Electronics/Semi)｜")
+
+
+def _without_tw_badge(title: str | None) -> str | None:
+    return _TW_BADGE.sub("", title) if title else title
+
+
 async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
     """Re-run enrich_flags on cached rows after matcher changes.
 
@@ -340,11 +347,12 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
     Taiwan dashboard until they age out — unless startup re-derives the
     flags. Idempotent: a second pass sees the same enrich_flags output.
     """
+    from .collectors.ransom import victim_tw_identity
     from .ops import explain_priority
     from .priority import assign_priority, enrich_flags
 
     cur = await db.execute(
-        "SELECT id, title, title_en, summary, vendor, product, "
+        "SELECT id, title, title_en, summary, vendor, product, raw_json, "
         "is_ransomware, is_tw_industry, tw_entities_json, "
         "is_finance, finance_entities_json, is_microsoft, ms_entities_json, "
         "tags_json, sources_json, layer_id, verification, priority, "
@@ -358,7 +366,7 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
     fixed = 0
     for r in rows:
         (
-            item_id, title, title_en, summary, vendor, product,
+            item_id, title, title_en, summary, vendor, product, raw_json,
             is_ransom, is_tw, tw_json, is_fin, fin_json, is_ms, ms_json,
             tags_json, sources_json, layer_id, verification, priority,
             known_ransom, epss, source_name, extras_json, analyst_verdict,
@@ -369,6 +377,15 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
             vendor or "",
             product or "",
         )
+        # A leak-site summary quotes the victim's blurb, which names other
+        # companies, so these cards take their Taiwan identity from raw_json.
+        listing = _parse_extras(raw_json)
+        if "leak-site" in _load_json_list(tags_json) and listing.get("victim"):
+            flags["is_tw_industry"], flags["tw_entities"] = victim_tw_identity(
+                listing["victim"],
+                listing.get("website") or "",
+                listing.get("country") or "",
+            )
         new_tw = flags["tw_entities"]
         new_fin = flags["finance_entities"]
         new_ms = flags["ms_entities"]
@@ -443,7 +460,7 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
             "is_ransomware=?, is_tw_industry=?, tw_entities_json=?, "
             "is_finance=?, finance_entities_json=?, "
             "is_microsoft=?, ms_entities_json=?, "
-            "tags_json=?, priority=?, extras_json=? "
+            "tags_json=?, priority=?, extras_json=?, title=?, title_en=? "
             "WHERE id=?",
             (
                 new_ransom,
@@ -456,6 +473,8 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
                 json.dumps(tags, ensure_ascii=False),
                 new_priority,
                 extras_out,
+                title if new_is_tw else _without_tw_badge(title),
+                title_en if new_is_tw else _without_tw_badge(title_en),
                 item_id,
             ),
         )
@@ -734,19 +753,26 @@ async def mark_superseded_ransom_rows(
     Match by victim substring / name-key, group alias, or shared website
     domain (the same three join keys the dual-source rule uses).
     """
-    from .collectors.ransom import _group_key, _victim_domain, _victim_name_key
+    from .collectors.ransom import (
+        _exact_name,
+        _group_key,
+        _victim_domain,
+        _victim_name_key,
+    )
 
     victim_l = (victim or "").strip().lower()
     group_l = (group or "").strip().lower()
     victim_key = _victim_name_key(victim)
     group_key = _group_key(group)
+    exact = _exact_name(victim)
     dual_domain = _victim_domain(website)
     if (not victim_l and not dual_domain) or not dual_id:
         return 0
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
-            "SELECT id, title, vendor, product, extras_json FROM intel_items "
+            "SELECT id, title, vendor, product, raw_json, extras_json "
+            "FROM intel_items "
             "WHERE id<>? AND status='open' AND layer_id='L6' AND is_ransomware=1 "
             "AND source_name IN ('Ransomware.live','RansomLook')",
             (dual_id,),
@@ -760,9 +786,12 @@ async def mark_superseded_ransom_rows(
             row_group = _group_key(row["vendor"] or "")
             row_domain = _victim_domain(row["product"] or "")
             domain_hit = bool(dual_domain and row_domain and dual_domain == row_domain)
-            victim_hit = bool(victim_l) and (
-                victim_l in title
-                or (len(victim_key) >= 5 and victim_key in title_key)
+            listed = str(_parse_extras(row["raw_json"]).get("victim") or "")
+            # A short name must be the whole name: "abc" sits inside
+            # "ABC Logistics", which is someone else.
+            victim_hit = bool(exact and exact == _exact_name(listed)) or (
+                len(victim_key) >= 5
+                and (victim_l in title or victim_key in title_key)
             )
             if not victim_hit and not domain_hit:
                 continue

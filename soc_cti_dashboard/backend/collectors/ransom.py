@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import unicodedata
 from datetime import date as _date, datetime
 from difflib import SequenceMatcher
 from typing import Any
@@ -168,6 +169,20 @@ def _victim_day(*values: str) -> _date | None:
     return None
 
 
+def _exact_name(value: str) -> str:
+    """A victim name for equality only: case, punctuation and legal form dropped.
+
+    Unlike _victim_name_key() it keeps every script. That one erases Korean or
+    Cyrillic, which would make unrelated victims "identical".
+    """
+    text = unicodedata.normalize("NFKC", value or "").casefold()
+    words = "".join(
+        c if unicodedata.category(c)[0] in "LMN" else " " for c in text
+    ).split()
+    name = "".join(w for w in words if w not in _LEGAL_SUFFIXES)
+    return _CJK_LEGAL_SUFFIX_RE.sub("", name)
+
+
 def _ransom_match(
     live: dict[str, Any],
     look: dict[str, Any],
@@ -183,7 +198,7 @@ def _ransom_match(
       B. name_sim ≥ 0.85 AND group_sim ≥ 0.90 (or alias) AND date gap ≤ window.
 
     Window defaults to 7 days; callers must not exceed MAX_DAY_GAP (14).
-    Short/generic names (< 5 normalised chars) cannot pass path B alone.
+    Short/generic names (< 5 normalised chars) pass path B only when identical.
     """
     gap = min(max(1, max_day_gap), MAX_DAY_GAP)
 
@@ -198,18 +213,21 @@ def _ransom_match(
     if live_domain and live_domain == look_domain:
         return f"domain={live_domain}"
 
-    live_name = _victim_name_key(
-        str(live.get("post_title") or live.get("victim") or "")
+    live_victim = str(live.get("post_title") or live.get("victim") or "")
+    look_victim = str(
+        look.get("post_title") or look.get("title") or look.get("victim") or ""
     )
-    look_name = _victim_name_key(
-        str(look.get("post_title") or look.get("title") or look.get("victim") or "")
-    )
-    if not live_name or not look_name or len(live_name) < 5 or len(look_name) < 5:
-        return None
-
-    name_sim = _similarity(live_name, look_name)
-    if name_sim < NAME_SIM_THRESHOLD:
-        return None
+    exact = _exact_name(live_victim)
+    if exact and exact == _exact_name(look_victim):
+        name_sim = 1.0  # an identical name needs no minimum length
+    else:
+        live_name = _victim_name_key(live_victim)
+        look_name = _victim_name_key(look_victim)
+        if len(live_name) < 5 or len(look_name) < 5:
+            return None
+        name_sim = _similarity(live_name, look_name)
+        if name_sim < NAME_SIM_THRESHOLD:
+            return None
 
     live_group = _group_key(str(live.get("group_name") or live.get("group") or ""))
     look_group = _group_key(str(look.get("group_name") or look.get("group") or ""))
@@ -241,6 +259,19 @@ def _ransom_match(
     )
 
 
+def victim_tw_identity(
+    victim: str, website: str = "", country: str = ""
+) -> tuple[bool, list[dict[str, str]]]:
+    """Whether a leak-site victim is Taiwanese, and which watchlist names it is.
+
+    Never the description: leak sites pad it with the victim's customers and
+    rivals, so naming TSMC there says nothing about who was hit.
+    """
+    entities = enrich_flags(victim, "", website, "")["tw_entities"]
+    c = (country or "").strip().lower()
+    return bool(entities) or c in ("tw", "twn") or "taiwan" in c, entities
+
+
 async def _upsert_ransom_victim_item(
     *,
     source_id: str,
@@ -263,14 +294,10 @@ async def _upsert_ransom_victim_item(
     blob_parts = [victim, group, description, country, website, activity]
     flags = enrich_flags(victim, " ".join(blob_parts), website, "")
     is_ransom = True  # victim listing from ransomware tracker
-    is_tw = flags["is_tw_industry"]
+    is_tw, tw_entities = victim_tw_identity(victim, website, country)
+    flags = {**flags, "is_tw_industry": is_tw, "tw_entities": tw_entities}
     is_finance = flags["is_finance"]
     is_ms = flags["is_microsoft"]
-    # Country TW is industry-adjacent for Taiwan SOC
-    if (country or "").upper() in ("TW", "TWN") or "taiwan" in (country or "").lower():
-        # keep is_tw only if watchlist hit; still tag country in summary
-        pass
-
     sources = [source_name] + (extra_sources or [])
     source_count = len(sources) if dual_verified else 1
     if dual_verified:
@@ -524,7 +551,7 @@ async def collect_ransomware_live(max_items: int | None = None) -> int:
                 group=str(group),
                 description=str(row.get("description") or "")[:900],
                 country=str(row.get("country") or ""),
-                website=str(row.get("website") or ""),
+                website=str(row.get("website") or row.get("domain") or ""),
                 activity=str(row.get("activity") or row.get("sector") or ""),
                 discovered=str(row.get("discovered") or ""),
                 published=str(row.get("published") or row.get("attackdate") or ""),
@@ -704,6 +731,7 @@ async def dual_source_ransom_trackers() -> int:
         # Candidate buckets: exact domain, else name key for fuzzy pass
         look_by_domain: dict[str, list[dict]] = {}
         look_by_name: dict[str, list[dict]] = {}
+        look_by_exact: dict[str, list[dict]] = {}
         for row in rl_rows[:120]:
             dom = _victim_domain(
                 str(row.get("website") or ""),
@@ -712,9 +740,13 @@ async def dual_source_ransom_trackers() -> int:
             )
             if dom:
                 look_by_domain.setdefault(dom, []).append(row)
-            nm = _victim_name_key(
-                str(row.get("post_title") or row.get("title") or row.get("victim") or "")
+            name = str(
+                row.get("post_title") or row.get("title") or row.get("victim") or ""
             )
+            exact = _exact_name(name)
+            if exact:
+                look_by_exact.setdefault(exact, []).append(row)
+            nm = _victim_name_key(name)
             if len(nm) >= 5:
                 look_by_name.setdefault(nm, []).append(row)
 
@@ -752,7 +784,9 @@ async def dual_source_ransom_trackers() -> int:
                     str(row.get("website") or ""), str(row.get("post_url") or "")
                 ),
                 [],
-            ) + look_by_name.get(_victim_name_key(victim), [])
+            ) + look_by_name.get(_victim_name_key(victim), []) + look_by_exact.get(
+                _exact_name(victim), []
+            )
             # Also try other name-bucket keys that share a long prefix (≥4)
             # so 85% similarity can still fire without O(n²) on all rows.
             vn = _victim_name_key(victim)
@@ -788,7 +822,7 @@ async def dual_source_ransom_trackers() -> int:
                 group=group,
                 description=str(row.get("description") or "")[:900],
                 country=str(row.get("country") or ""),
-                website=str(row.get("website") or ""),
+                website=str(row.get("website") or row.get("domain") or ""),
                 activity=str(row.get("activity") or ""),
                 discovered=str(row.get("discovered") or ""),
                 published=str(row.get("published") or ""),
