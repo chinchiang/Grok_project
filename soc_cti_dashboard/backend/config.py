@@ -1348,6 +1348,7 @@ TW_ELECTRONICS_WATCHLIST = [
     {"key": "psmc", "aliases": ["psmc"], "tier": "semi"},
     {"key": "pti", "aliases": ["powertech", "力成", "6239"], "tier": "semi"},
     {"key": "kyec", "aliases": ["kyec", "京元電子", "2449"], "tier": "semi"},
+    {"key": "spil", "aliases": ["siliconware", "矽品"], "tier": "semi"},
     {"key": "chipbond", "aliases": ["chipbond", "頎邦", "6147"], "tier": "semi"},
     {"key": "auo", "aliases": ["auo", "友達", "2409"], "tier": "display"},
     {"key": "innolux", "aliases": ["innolux", "群創", "3481"], "tier": "display"},
