@@ -68,7 +68,7 @@ async def collect_cisa_ics(max_items: int | None = None) -> int:
                 latency_ms=ms,
                 detail=(
                     f"source=ICS-Advisory-Project CSV mirror; "
-                    f"official RSS blocked ({'; '.join(errors)[:180]})"
+                    f"official RSS blocked ({'; '.join(errors)[:180]}) (fallback)"
                 ),
             )
             return n

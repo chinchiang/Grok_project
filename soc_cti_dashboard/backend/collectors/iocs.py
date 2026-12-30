@@ -350,23 +350,32 @@ async def collect_otx_pulses(max_items: int | None = None) -> int:
             "X-OTX-API-KEY": OTX_API_KEY,
         }
         pulses: list[dict] = []
+        answered = False  # did any endpoint return a list, even an empty one?
+        failures: list[str] = []
         async with await _client() as client:
             # Prefer subscribed pulses; fall back to activity
             for url in (OTX_PULSES_URL, OTX_PULSE_ACTIVITY_URL):
+                endpoint = url.rstrip("/").rsplit("/", 1)[-1]
                 try:
                     r = await client.get(
                         url, headers=headers, params={"limit": str(limit)}
                     )
-                    if r.status_code == 200:
-                        data = r.json()
-                        if isinstance(data, dict):
-                            pulses = data.get("results") or data.get("pulses") or []
-                        elif isinstance(data, list):
-                            pulses = data
-                        if pulses:
-                            break
-                except Exception:
-                    continue
+                    if r.status_code != 200:
+                        failures.append(f"{endpoint}: HTTP {r.status_code}")
+                        continue
+                    data = r.json()
+                    if isinstance(data, dict):
+                        pulses = data.get("results") or data.get("pulses") or []
+                    elif isinstance(data, list):
+                        pulses = data
+                    answered = True
+                    if pulses:
+                        break
+                except Exception as e:
+                    failures.append(f"{endpoint}: {type(e).__name__}: {e}")
+
+        if not answered:
+            raise RuntimeError("; ".join(failures) or "OTX gave no response")
 
         for p in pulses[:limit]:
             name = (p.get("name") or p.get("title") or "OTX Pulse").strip()
