@@ -61,6 +61,11 @@ _TICKER_CONTEXT = (
 
 _alias_re_cache: dict[str, re.Pattern[str]] = {}
 
+# CJK names that also occur across the seam of ordinary words.
+_CJK_GUARDS = {
+    "矽品": r"(?<!晶)矽品(?![質牌項])",  # 多晶矽品質 is about silicon quality
+}
+
 
 def _alias_regex(alias: str) -> re.Pattern[str]:
     """Compile an alias into a false-positive-resistant matcher (2.2).
@@ -103,7 +108,7 @@ def _alias_regex(alias: str) -> re.Pattern[str]:
             re.I,
         )
     elif _CJK_RE.search(a):
-        pattern = re.compile(re.escape(a))
+        pattern = re.compile(_CJK_GUARDS.get(a, re.escape(a)))
     elif a.endswith("-"):
         pattern = re.compile(rf"(?<![0-9a-z]){re.escape(a)}", re.I)
     elif a.endswith("*"):
