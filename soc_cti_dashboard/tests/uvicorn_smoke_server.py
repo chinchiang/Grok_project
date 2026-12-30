@@ -23,7 +23,16 @@ def deny_outbound(*args, **kwargs):
 
 
 main._bootstrap = no_bootstrap
-socket.socket.connect = deny_outbound
+_connect = socket.socket.connect
+
+
+def loopback_only(sock, address):
+    if address[0] not in ("127.0.0.1", "::1"):
+        deny_outbound()
+    return _connect(sock, address)
+
+
+socket.socket.connect = loopback_only
 socket.socket.connect_ex = deny_outbound
 
 

@@ -14,6 +14,17 @@ import uvicorn
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 ROOT = Path(__file__).resolve().parents[1]
+# A ceiling, not a delay. A cold start takes 6-14 s on a busy Windows machine.
+STARTUP_TIMEOUT = 60
+
+
+def accepts_connections(port):
+    """uvicorn logs "startup complete" before it calls listen(), so ask the port."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return False
+    return True
 
 
 @pytest.fixture(params=[None, ""])
@@ -32,14 +43,14 @@ def server(request, tmp_path):
         proc = subprocess.Popen([sys.executable, str(ROOT / "tests/uvicorn_smoke_server.py")],
                                 cwd=ROOT, env=env, stdout=log, stderr=log)
         try:
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + STARTUP_TIMEOUT
             info = None
             while time.monotonic() < deadline:
                 text = output.read_text()
                 for line in text.splitlines():
                     if line.startswith('{"port":'):
                         info = json.loads(line)
-                if info and "Application startup complete" in text:
+                if info and accepts_connections(info["port"]):
                     break
                 assert proc.poll() is None, text
                 time.sleep(0.05)
