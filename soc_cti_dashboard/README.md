@@ -174,6 +174,7 @@ python scripts/export_static.py
 | `SOC_CTI_API_KEY`（或 `API_KEY`） | 未設＝**寫入端點停用（401）** | 設定後 `POST /api/scan/manual` 與判定端點需帶 `X-API-Key: <key>` 或 `Authorization: Bearer <key>`（常數時間比對）。**必設** |
 | `SOC_CTI_ALLOW_UNAUTHENTICATED` | `0` | 設 `1` 才恢復「未設金鑰即免驗證」的舊行為，僅供拋棄式本機測試；啟動時會記錄警告 |
 | `SOC_CTI_BIND` | `127.0.0.1` | `run.py` 監聽位址。GET `/api/intel` 無認證且含 `raw_json`，預設不綁區網。需要時才設 `0.0.0.0` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | `run.py` 信任哪些來源送來的 `X-Forwarded-*`。空字串＝不信任任何代理；不可設 `*`。見[反向代理驗證](#uvicorn-升級與反向代理驗證) |
 | `CORS_ORIGINS` | `http://127.0.0.1:8787,http://localhost:8787` | 逗號分隔允許來源。內建前端與 API **同源**，僅前端分離部署時需調整 |
 | `EPSS_P2_THRESHOLD` | 沿用 `EPSS_TOP_MIN`（`0.5`） | **P2 判級**門檻，與抓取門檻 `EPSS_TOP_MIN` 獨立；調整會直接改變評鑑結果 |
 
@@ -197,6 +198,39 @@ curl -X POST http://127.0.0.1:8787/api/intel/<id>/verdict \
 > `write_endpoints_enabled`（完全未設金鑰且未開啟豁免時為 `false`），可確認金鑰是否生效。
 > 本機 UI 以 `X-API-Key` 送出右上角「金鑰」的值（只存在該分頁 sessionStorage）。
 > 公開 GitHub Pages 匯出**不含** L4 EASM 與 HIBP 網域監控——那些是攻擊面資料，只留本機 API。
+
+## Uvicorn 升級與反向代理驗證
+
+`python run.py` 預設仍監聽 `127.0.0.1:8787`，使用 HTTP/1.1；不啟用實驗性 HTTP/2。
+`FORWARDED_ALLOW_IPS` 未設定時明確維持 `127.0.0.1`，避免 Uvicorn 0.53.0
+新增的 `::1` 預設信任擴大既有邊界。設為空字串表示不信任任何代理；
+只有實際使用 IPv6 loopback 代理時，才明確設為 `127.0.0.1,::1`。
+此設定只控制 forwarded headers，不能取代 API key、存取控制或 TLS。
+
+對外部署前，需記錄實際啟動命令、Python/OS 版本、`SOC_CTI_BIND`、
+`FORWARDED_ALLOW_IPS`、代理到後端的來源位址，以及代理清理／重建
+`X-Forwarded-For`、`X-Forwarded-Proto` 的設定；不可使用 `*` 信任所有來源。
+若自行改用 Uvicorn CLI，必須明確傳入相同的 proxy trust 設定，因為它不經過 `run.py`。
+Repository 的 Pages workflow 只發布靜態檔，不能證明外部主機的反向代理設定。
+
+`tests/test_uvicorn_transport.py` 隨現有 sanity gate 執行：啟動真實 Uvicorn，
+驗證首頁、health、未授權寫入 401、同連線重用、混合大小寫 Connection close
+token、trusted/untrusted proxy headers 與正常關閉。測試使用暫存資料庫、
+停用排程與 bootstrap 並阻擋 outbound socket；診斷端點僅存在測試子程序。
+IPv6 信任邊界另以 ASGI peer 測試，不宣稱已驗證實際 IPv6 listener 或代理部署。
+
+依[測試](#測試)一節安裝後，在 `soc_cti_dashboard/` 執行：
+
+```powershell
+# Windows PowerShell
+$env:PYTHONUTF8 = "1"; $env:PYTHONPATH = "..;."
+python -m pytest tests/test_uvicorn_transport.py -q
+```
+
+```bash
+# Linux／macOS
+PYTHONPATH=..:. python -m pytest tests/test_uvicorn_transport.py -q
+```
 
 ## 前端安全（CSP）
 
@@ -247,11 +281,29 @@ backend/
 
 ## 測試
 
+Windows PowerShell（鎖定檔在 Linux 編譯，含不支援 Windows 的 `uvloop`，安裝時要略過；
+其餘套件仍逐一驗證 hash）：
+
 ```powershell
 cd soc_cti_dashboard
-pip install --require-hashes -r requirements-dev.txt
-$env:PYTHONPATH = "."
-python -m pytest tests/ -q
+$skip = $false
+Get-Content requirements-dev.txt | ForEach-Object {
+  if ($_ -match '^[A-Za-z]') { $skip = $_ -like 'uvloop==*' }
+  if (-not $skip) { $_ }
+} | Set-Content "$env:TEMP\requirements-win.txt"
+python -m pip install --require-hashes --no-deps -r "$env:TEMP\requirements-win.txt"
+python -m pip install colorama==0.4.6 tzdata   # 僅 Windows 需要，鎖定檔未收錄
+$env:PYTHONUTF8 = "1"        # 否則部分測試以 cp950 讀原始檔而失敗
+$env:PYTHONPATH = "..;."
+python -m pytest tests/ ../preemptive_daily_brief/tests/ -q
+```
+
+Linux／macOS（與 CI 相同）：
+
+```bash
+cd soc_cti_dashboard
+python -m pip install --require-hashes -r requirements-dev.txt
+PYTHONPATH=..:. python -m pytest tests/ ../preemptive_daily_brief/tests/ -q
 ```
 
 GitHub Actions 於部署前執行同一組檢查（`node --check` ＋ `py_compile` ＋ pytest）；未通過即**中止部署**，不會把壞版本推上 Pages。
