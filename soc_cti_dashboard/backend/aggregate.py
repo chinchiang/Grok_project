@@ -27,11 +27,25 @@ from __future__ import annotations
 import base64
 import json
 import re
+import unicodedata
 from collections import defaultdict
+from difflib import SequenceMatcher
 from typing import Any, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .collectors.ransom import DEFAULT_DAY_GAP, _ransom_match, _victim_day, _victim_domain
+from .collectors.ransom import (
+    _CJK_LEGAL_SUFFIX_RE,
+    _LEGAL_SUFFIXES,
+    DEFAULT_DAY_GAP,
+    GROUP_SIM_THRESHOLD,
+    NAME_SIM_THRESHOLD,
+    _group_key,
+    _ransom_match,
+    _similarity,
+    _victim_day,
+    _victim_domain,
+    _victim_name_key,
+)
 from .database import apply_aggregation, items_for_aggregation, leak_site_items
 from .ops import explain_priority
 from .priority import assign_priority, assign_verification
@@ -207,16 +221,33 @@ def _listing(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _exact_name(value: str) -> str:
+    """A victim name for equality only: case, punctuation and legal form dropped.
+
+    Unlike _victim_name_key() it keeps every script. That one erases Korean or
+    Cyrillic, which would make unrelated victims "identical".
+    """
+    text = unicodedata.normalize("NFKC", value or "").casefold()
+    words = "".join(
+        c if unicodedata.category(c)[0] in "LMN" else " " for c in text
+    ).split()
+    name = "".join(w for w in words if w not in _LEGAL_SUFFIXES)
+    return _CJK_LEGAL_SUFFIX_RE.sub("", name)
+
+
 def _same_listing(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Same victim, group and date, by the dual-source spec in collectors/ransom.
 
     _ransom_match() is not given the website: a shared domain would pass it on
-    its own. The domain only stands in for the victim name here, so group and
-    date are still checked.
+    its own. A shared domain or an identical name only settles the victim here,
+    so group and date are still checked.
     """
     x, y = _listing(a), _listing(b)
-    if x["domain"] and x["domain"] == y["domain"]:
-        x["victim"] = y["victim"] = x["domain"]
+    name = _exact_name(str(x["victim"] or ""))
+    identical = bool(name) and name == _exact_name(str(y["victim"] or ""))
+    if identical or (x["domain"] and x["domain"] == y["domain"]):
+        # Long enough to clear the fuzzy rule's minimum length.
+        x["victim"] = y["victim"] = "same-victim"
     x.pop("domain")
     y.pop("domain")
     return _ransom_match(x, y) is not None
@@ -303,30 +334,85 @@ def _source_names(items: Iterable[dict[str, Any]]) -> list[str]:
     return seen
 
 
-async def _retract_leak_site_corroboration() -> int:
-    """Demote leak-site cards whose corroboration fails today's rule.
+class _LeakSiteIndex:
+    """Leak-site cards by group and day, to find a card's partners.
 
-    Dual-source cards come from collectors/ransom, not from this pass.
+    The table only grows and demoted cards are looked at on every run, so the
+    full _independent() check is kept for pairs that could pass it: compatible
+    group, dates within DEFAULT_DAY_GAP, and a name or domain that could match.
     """
-    leak = []
-    for card in await leak_site_items():
-        listing = _listing(card)
-        day = _victim_day(
-            str(listing["discovered"] or ""), str(listing["published"] or "")
-        )
-        leak.append((day, card))
+
+    def __init__(self, cards: list[dict[str, Any]]) -> None:
+        self.keys: dict[str, tuple] = {}
+        self.by_group_day: dict[tuple, list[dict]] = defaultdict(list)
+        self.groups: set[str] = set()
+        self._compatible: dict[str, list[str]] = {}
+        for card in cards:
+            listing = _listing(card)
+            day = _victim_day(
+                str(listing["discovered"] or ""), str(listing["published"] or "")
+            )
+            group = _group_key(str(listing["group"] or ""))
+            if not day or not group:
+                continue
+            victim = str(listing["victim"] or "")
+            self.keys[card["id"]] = (
+                group, day, _exact_name(victim), listing["domain"], _victim_name_key(victim),
+            )
+            self.by_group_day[group, day.toordinal()].append(card)
+            self.groups.add(group)
+
+    def partners(self, card: dict[str, Any]):
+        """Cards that independently report the same listing."""
+        if card["id"] not in self.keys:
+            return
+        group, day, exact, domain, name = self.keys[card["id"]]
+        if group not in self._compatible:
+            self._compatible[group] = [
+                g for g in self.groups
+                if g == group or _similarity(group, g) >= GROUP_SIM_THRESHOLD
+            ]
+        today = day.toordinal()
+        for g in self._compatible[group]:
+            for d in range(today - DEFAULT_DAY_GAP, today + DEFAULT_DAY_GAP + 1):
+                for other in self.by_group_day.get((g, d), ()):
+                    _, _, o_exact, o_domain, o_name = self.keys[other["id"]]
+                    could_match = (
+                        (exact and exact == o_exact)
+                        or (domain and domain == o_domain)
+                        # quick_ratio() is never below the ratio() the rule uses.
+                        or (
+                            name and o_name
+                            and SequenceMatcher(None, name, o_name).quick_ratio()
+                            >= NAME_SIM_THRESHOLD
+                        )
+                    )
+                    if could_match and _independent(card, other):
+                        yield other
+
+
+async def _recheck_leak_site_cards() -> tuple[int, list[tuple[dict, list[dict]]]]:
+    """Apply today's rule to what earlier runs stored, however old.
+
+    Returns how many cards lost their corroboration, and the demoted cards that
+    qualify after all, each with its partners. Dual-source cards come from
+    collectors/ransom, not from this pass.
+    """
+    cards = await leak_site_items()
+    index = _LeakSiteIndex(cards)
     retracted = 0
-    for day, card in leak:
-        if not card.get("corroborated_by") or "dual-source" in card["tags"]:
+    restorable = []
+    for card in cards:
+        # A list means this pass stored it: empty once retracted.
+        corroborated_by = card.get("corroborated_by")
+        if corroborated_by is None or "dual-source" in card["tags"]:
             continue
-        # The rule needs dates within DEFAULT_DAY_GAP, so compare days first:
-        # the table only grows, and the full check on every pair is slow.
-        if day and any(
-            other_day
-            and abs((other_day - day).days) <= DEFAULT_DAY_GAP
-            and _independent(card, other)
-            for other_day, other in leak
-        ):
+        if not corroborated_by:
+            partners = list(index.partners(card))
+            if partners:
+                restorable.append((card, partners))
+            continue
+        if next(index.partners(card), None):
             continue
         await apply_aggregation(
             card["id"],
@@ -339,7 +425,7 @@ async def _retract_leak_site_corroboration() -> int:
             corroborated_by=[],
         )
         retracted += 1
-    return retracted
+    return retracted, restorable
 
 
 async def aggregate_cross_source_events(
@@ -350,7 +436,13 @@ async def aggregate_cross_source_events(
     by_id = {i["id"]: i for i in items if i.get("id")}
     linked = find_corroborations(items)
 
-    retracted = await _retract_leak_site_corroboration()
+    retracted, restorable = await _recheck_leak_site_cards()
+    # Demoted cards that qualify go through the same upgrade as fresh ones.
+    for card, partners in restorable:
+        by_id[card["id"]] = card
+        for partner in partners:
+            by_id.setdefault(partner["id"], partner)
+            linked.setdefault(card["id"], set()).add(partner["id"])
     upgraded = 0
     priority_changes: dict[str, int] = defaultdict(int)
 
