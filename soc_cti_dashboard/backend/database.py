@@ -642,6 +642,20 @@ async def items_for_aggregation(days: int = 14, limit: int = 1200) -> list[dict[
             return [_row_to_item(r) for r in await cur.fetchall()]
 
 
+async def leak_site_items() -> list[dict[str, Any]]:
+    """Every leak-site card, however old.
+
+    Stored corroboration outlives the aggregation window, so re-checking it
+    cannot use items_for_aggregation().
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM intel_items WHERE tags_json LIKE '%\"leak-site\"%'"
+        ) as cur:
+            return [_row_to_item(r) for r in await cur.fetchall()]
+
+
 # Collectors bake an "unverified" badge into the title at ingest time. Once
 # corroboration raises the verification, that prefix contradicts the card's own
 # badge, so it is stripped when the item is upgraded.
@@ -671,13 +685,15 @@ async def apply_aggregation(
             return
         if row["analyst_verdict"] == "false_positive":
             return
-        if verification != "unverified":
-            title = _UNVERIFIED_PREFIX.sub("", row["title"] or "")
-            title_en = _UNVERIFIED_PREFIX.sub("", row["title_en"] or "")
-            await db.execute(
-                "UPDATE intel_items SET title=?, title_en=? WHERE id=?",
-                (title, title_en, item_id),
-            )
+        title = _UNVERIFIED_PREFIX.sub("", row["title"] or "")
+        title_en = _UNVERIFIED_PREFIX.sub("", row["title_en"] or "")
+        if verification == "unverified":  # corroboration taken back
+            title = f"[未核實 Unverified] {title}"
+            title_en = f"[Unverified] {title_en}"
+        await db.execute(
+            "UPDATE intel_items SET title=?, title_en=? WHERE id=?",
+            (title, title_en, item_id),
+        )
         try:
             extras = json.loads(row["extras_json"] or "{}")
         except json.JSONDecodeError:

@@ -31,8 +31,8 @@ from collections import defaultdict
 from typing import Any, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .collectors.ransom import _ransom_match, _victim_domain
-from .database import apply_aggregation, items_for_aggregation
+from .collectors.ransom import DEFAULT_DAY_GAP, _ransom_match, _victim_day, _victim_domain
+from .database import apply_aggregation, items_for_aggregation, leak_site_items
 from .ops import explain_priority
 from .priority import assign_priority, assign_verification
 
@@ -303,6 +303,45 @@ def _source_names(items: Iterable[dict[str, Any]]) -> list[str]:
     return seen
 
 
+async def _retract_leak_site_corroboration() -> int:
+    """Demote leak-site cards whose corroboration fails today's rule.
+
+    Dual-source cards come from collectors/ransom, not from this pass.
+    """
+    leak = []
+    for card in await leak_site_items():
+        listing = _listing(card)
+        day = _victim_day(
+            str(listing["discovered"] or ""), str(listing["published"] or "")
+        )
+        leak.append((day, card))
+    retracted = 0
+    for day, card in leak:
+        if not card.get("corroborated_by") or "dual-source" in card["tags"]:
+            continue
+        # The rule needs dates within DEFAULT_DAY_GAP, so compare days first:
+        # the table only grows, and the full check on every pair is slow.
+        if day and any(
+            other_day
+            and abs((other_day - day).days) <= DEFAULT_DAY_GAP
+            and _independent(card, other)
+            for other_day, other in leak
+        ):
+            continue
+        await apply_aggregation(
+            card["id"],
+            sources=[card.get("source_name")],
+            priority="P3",
+            verification="unverified",
+            admiralty="C3",
+            rationale_zh="P3；撤銷跨來源佐證：沒有受害者、集團與日期相符的另一來源，列入複核",
+            rationale_en="P3; corroboration retracted: no other source matches victim, group and date; queued for review",
+            corroborated_by=[],
+        )
+        retracted += 1
+    return retracted
+
+
 async def aggregate_cross_source_events(
     *, window_days: int = 14, limit: int = 1200
 ) -> dict[str, Any]:
@@ -311,6 +350,7 @@ async def aggregate_cross_source_events(
     by_id = {i["id"]: i for i in items if i.get("id")}
     linked = find_corroborations(items)
 
+    retracted = await _retract_leak_site_corroboration()
     upgraded = 0
     priority_changes: dict[str, int] = defaultdict(int)
 
@@ -393,5 +433,6 @@ async def aggregate_cross_source_events(
         "examined": len(items),
         "clustered": len(linked),
         "rescored": upgraded,
+        "retracted": retracted,
         "priority_changes": dict(priority_changes),
     }
