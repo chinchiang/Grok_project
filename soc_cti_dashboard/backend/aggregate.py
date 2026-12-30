@@ -27,18 +27,16 @@ from __future__ import annotations
 import base64
 import json
 import re
-import unicodedata
 from collections import defaultdict
 from difflib import SequenceMatcher
 from typing import Any, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .collectors.ransom import (
-    _CJK_LEGAL_SUFFIX_RE,
-    _LEGAL_SUFFIXES,
     DEFAULT_DAY_GAP,
     GROUP_SIM_THRESHOLD,
     NAME_SIM_THRESHOLD,
+    _exact_name,
     _group_key,
     _ransom_match,
     _similarity,
@@ -219,20 +217,6 @@ def _listing(item: dict[str, Any]) -> dict[str, Any]:
         "published": item.get("published_at"),
         "domain": _victim_domain(str(raw.get("website") or "")),
     }
-
-
-def _exact_name(value: str) -> str:
-    """A victim name for equality only: case, punctuation and legal form dropped.
-
-    Unlike _victim_name_key() it keeps every script. That one erases Korean or
-    Cyrillic, which would make unrelated victims "identical".
-    """
-    text = unicodedata.normalize("NFKC", value or "").casefold()
-    words = "".join(
-        c if unicodedata.category(c)[0] in "LMN" else " " for c in text
-    ).split()
-    name = "".join(w for w in words if w not in _LEGAL_SUFFIXES)
-    return _CJK_LEGAL_SUFFIX_RE.sub("", name)
 
 
 def _same_listing(a: dict[str, Any], b: dict[str, Any]) -> bool:
