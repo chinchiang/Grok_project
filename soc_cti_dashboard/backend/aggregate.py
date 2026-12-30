@@ -17,17 +17,34 @@ Corroboration requires all of:
 * a genuinely different source name; and
 * a different link domain, so two Google News mirrors of one article (or a feed
   and its own fallback mirror) cannot corroborate each other.
+
+Leak-site cards are the exception to the event key: their titles are mostly
+boilerplate, so they need the same victim, group and date instead.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import re
 from collections import defaultdict
+from difflib import SequenceMatcher
 from typing import Any, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .database import apply_aggregation, items_for_aggregation
+from .collectors.ransom import (
+    DEFAULT_DAY_GAP,
+    GROUP_SIM_THRESHOLD,
+    NAME_SIM_THRESHOLD,
+    _exact_name,
+    _group_key,
+    _ransom_match,
+    _similarity,
+    _victim_day,
+    _victim_domain,
+    _victim_name_key,
+)
+from .database import apply_aggregation, items_for_aggregation, leak_site_items
 from .ops import explain_priority
 from .priority import assign_priority, assign_verification
 
@@ -187,6 +204,39 @@ def _same_publisher_family(a: str, b: str) -> bool:
     return len(shorter) >= 8 and shorter in longer
 
 
+def _listing(item: dict[str, Any]) -> dict[str, Any]:
+    """The victim, group and date behind a leak-site card."""
+    try:
+        raw = json.loads(item.get("raw_json") or "{}")
+    except json.JSONDecodeError:
+        raw = {}
+    return {
+        "victim": raw.get("victim"),
+        "group": raw.get("group"),
+        "discovered": item.get("date_added"),
+        "published": item.get("published_at"),
+        "domain": _victim_domain(str(raw.get("website") or "")),
+    }
+
+
+def _same_listing(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Same victim, group and date, by the dual-source spec in collectors/ransom.
+
+    _ransom_match() is not given the website: a shared domain would pass it on
+    its own. A shared domain or an identical name only settles the victim here,
+    so group and date are still checked.
+    """
+    x, y = _listing(a), _listing(b)
+    name = _exact_name(str(x["victim"] or ""))
+    identical = bool(name) and name == _exact_name(str(y["victim"] or ""))
+    if identical or (x["domain"] and x["domain"] == y["domain"]):
+        # Long enough to clear the fuzzy rule's minimum length.
+        x["victim"] = y["victim"] = "same-victim"
+    x.pop("domain")
+    y.pop("domain")
+    return _ransom_match(x, y) is not None
+
+
 def _independent(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """Two items corroborate only if they are really separate reports."""
     if a.get("id") == b.get("id"):
@@ -200,6 +250,8 @@ def _independent(a: dict[str, Any], b: dict[str, Any]) -> bool:
     da, db_ = link_domain(a.get("url") or ""), link_domain(b.get("url") or "")
     if da and db_ and da == db_:
         return False
+    if "leak-site" in (a.get("tags") or []) or "leak-site" in (b.get("tags") or []):
+        return _same_listing(a, b)
     return True
 
 
@@ -266,6 +318,100 @@ def _source_names(items: Iterable[dict[str, Any]]) -> list[str]:
     return seen
 
 
+class _LeakSiteIndex:
+    """Leak-site cards by group and day, to find a card's partners.
+
+    The table only grows and demoted cards are looked at on every run, so the
+    full _independent() check is kept for pairs that could pass it: compatible
+    group, dates within DEFAULT_DAY_GAP, and a name or domain that could match.
+    """
+
+    def __init__(self, cards: list[dict[str, Any]]) -> None:
+        self.keys: dict[str, tuple] = {}
+        self.by_group_day: dict[tuple, list[dict]] = defaultdict(list)
+        self.groups: set[str] = set()
+        self._compatible: dict[str, list[str]] = {}
+        for card in cards:
+            listing = _listing(card)
+            day = _victim_day(
+                str(listing["discovered"] or ""), str(listing["published"] or "")
+            )
+            group = _group_key(str(listing["group"] or ""))
+            if not day or not group:
+                continue
+            victim = str(listing["victim"] or "")
+            self.keys[card["id"]] = (
+                group, day, _exact_name(victim), listing["domain"], _victim_name_key(victim),
+            )
+            self.by_group_day[group, day.toordinal()].append(card)
+            self.groups.add(group)
+
+    def partners(self, card: dict[str, Any]):
+        """Cards that independently report the same listing."""
+        if card["id"] not in self.keys:
+            return
+        group, day, exact, domain, name = self.keys[card["id"]]
+        if group not in self._compatible:
+            self._compatible[group] = [
+                g for g in self.groups
+                if g == group or _similarity(group, g) >= GROUP_SIM_THRESHOLD
+            ]
+        today = day.toordinal()
+        for g in self._compatible[group]:
+            for d in range(today - DEFAULT_DAY_GAP, today + DEFAULT_DAY_GAP + 1):
+                for other in self.by_group_day.get((g, d), ()):
+                    _, _, o_exact, o_domain, o_name = self.keys[other["id"]]
+                    could_match = (
+                        (exact and exact == o_exact)
+                        or (domain and domain == o_domain)
+                        # quick_ratio() is never below the ratio() the rule uses.
+                        or (
+                            name and o_name
+                            and SequenceMatcher(None, name, o_name).quick_ratio()
+                            >= NAME_SIM_THRESHOLD
+                        )
+                    )
+                    if could_match and _independent(card, other):
+                        yield other
+
+
+async def _recheck_leak_site_cards() -> tuple[int, list[tuple[dict, list[dict]]]]:
+    """Apply today's rule to what earlier runs stored, however old.
+
+    Returns how many cards lost their corroboration, and the demoted cards that
+    qualify after all, each with its partners. Dual-source cards come from
+    collectors/ransom, not from this pass.
+    """
+    cards = await leak_site_items()
+    index = _LeakSiteIndex(cards)
+    retracted = 0
+    restorable = []
+    for card in cards:
+        # A list means this pass stored it: empty once retracted.
+        corroborated_by = card.get("corroborated_by")
+        if corroborated_by is None or "dual-source" in card["tags"]:
+            continue
+        if not corroborated_by:
+            partners = list(index.partners(card))
+            if partners:
+                restorable.append((card, partners))
+            continue
+        if next(index.partners(card), None):
+            continue
+        await apply_aggregation(
+            card["id"],
+            sources=[card.get("source_name")],
+            priority="P3",
+            verification="unverified",
+            admiralty="C3",
+            rationale_zh="P3；撤銷跨來源佐證：沒有受害者、集團與日期相符的另一來源，列入複核",
+            rationale_en="P3; corroboration retracted: no other source matches victim, group and date; queued for review",
+            corroborated_by=[],
+        )
+        retracted += 1
+    return retracted, restorable
+
+
 async def aggregate_cross_source_events(
     *, window_days: int = 14, limit: int = 1200
 ) -> dict[str, Any]:
@@ -274,6 +420,13 @@ async def aggregate_cross_source_events(
     by_id = {i["id"]: i for i in items if i.get("id")}
     linked = find_corroborations(items)
 
+    retracted, restorable = await _recheck_leak_site_cards()
+    # Demoted cards that qualify go through the same upgrade as fresh ones.
+    for card, partners in restorable:
+        by_id[card["id"]] = card
+        for partner in partners:
+            by_id.setdefault(partner["id"], partner)
+            linked.setdefault(card["id"], set()).add(partner["id"])
     upgraded = 0
     priority_changes: dict[str, int] = defaultdict(int)
 
@@ -356,5 +509,6 @@ async def aggregate_cross_source_events(
         "examined": len(items),
         "clustered": len(linked),
         "rescored": upgraded,
+        "retracted": retracted,
         "priority_changes": dict(priority_changes),
     }

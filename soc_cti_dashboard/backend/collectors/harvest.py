@@ -16,7 +16,7 @@ from ..config import (
     TWCERT_TVN_GNEWS_RSS,
     LAYERS,
 )
-from ..database import now_iso, set_meta
+from ..database import get_source_health, now_iso, set_meta
 
 from ._base import _mark
 from .breaches import collect_hibp_breaches
@@ -61,6 +61,34 @@ def _step_item_count(step: Any) -> int:
     return total
 
 
+# Which harvest step each source belongs to, for sources that are not one of
+# the registered intel feeds or an X account (those are counted as nested).
+_SOURCE_STEP = {
+    "cisa_kev": "cisa_kev",
+    "first_epss": "epss_top",
+    "first_epss_top": "epss_top",
+    "twcert_news_rss": "twcert",
+    "twcert_tvn_rss": "twcert",
+    "abusech_threatfox": "abusech",
+    "otx_pulse": "otx",
+    "shodan": "shodan",
+    "censys": "censys",
+    "hibp": "hibp",
+    "ransomware_live": "ransomware_live",
+    "ransomlook": "ransomlook",
+    "ransom_dual_verify": "ransom_dual",
+    "cisa_ics_rss": "cisa_ics",
+}
+
+
+def _failure_name(source_id: str, intel_feeds: dict[str, Any]) -> str:
+    if source_id in intel_feeds:
+        return f"intel_feeds.{source_id}"
+    if source_id.startswith("x_") and source_id != "x_darkweb":
+        return f"x_darkweb.{source_id}"
+    return _SOURCE_STEP.get(source_id, source_id)
+
+
 def build_harvest_metrics(results: dict[str, Any]) -> dict[str, Any]:
     """Derive a compact, structured harvest summary for logs and scan_meta.
 
@@ -103,10 +131,27 @@ def build_harvest_metrics(results: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
+    # Collectors catch their own errors and return 0, so a step can look fine
+    # while its source gave nothing. Their health rows say what happened.
+    intel_feeds = steps.get("intel_feeds") or {}
+    fallback_sources: list[str] = []
+    seen = {f["step"] for f in failed}
+    for row in results.get("sources") or []:
+        source_id = str(row.get("source_id") or "")
+        if row.get("status") == "degraded":
+            step_name = _failure_name(source_id, intel_feeds)
+            if step_name not in seen:
+                seen.add(step_name)
+                error = str(row.get("last_error") or row.get("detail") or "unknown")
+                failed.append({"step": step_name, "error": error[:300]})
+        elif str(row.get("detail") or "").endswith("(fallback)"):
+            fallback_sources.append(source_id)
+    ok_names = [name for name in ok_names if name not in seen]
+
     steps_total = len([k for k, v in steps.items() if isinstance(v, dict)])
-    steps_failed = len([f for f in failed if not f["step"].startswith("intel_feeds.")])
     # Count nested feed failures separately so the headline rate stays stable
-    nested_feed_failures = len([f for f in failed if f["step"].startswith("intel_feeds.")])
+    nested_feed_failures = len([f for f in failed if "." in f["step"]])
+    steps_failed = len(failed) - nested_feed_failures
     steps_ok = max(0, steps_total - steps_failed)
     failure_rate = round(steps_failed / steps_total, 4) if steps_total else 0.0
 
@@ -134,6 +179,8 @@ def build_harvest_metrics(results: dict[str, Any]) -> dict[str, Any]:
         "items_collected": items_collected,
         "failed": failed,
         "ok_steps": ok_names,
+        "fallback_feeds": len(fallback_sources),
+        "fallback_sources": sorted(fallback_sources),
     }
 
 
@@ -185,48 +232,26 @@ async def run_full_harvest() -> dict[str, Any]:
         name="TWCERT/CC 資安新聞 RSS",
         url=TWCERT_NEWS_RSS,
         fallback_url=TWCERT_NEWS_EN_RSS,
+        fallback_urls=[TWCERT_NEWS_GNEWS_RSS],
         darkweb_indirect=False,
         force_ransomware_scan=True,
         max_items=25,
         extra_tags=["ot-it", "ot-gov", "official-gov", "twcert", "tw"],
         title_prefix="🇹🇼 TWCERT",
     )
-    if n_news == 0:
-        n_news = await collect_rss_layer(
-            source_id="twcert_news_rss",
-            layer_id="L2",
-            name="TWCERT/CC 資安新聞 RSS",
-            url=TWCERT_NEWS_GNEWS_RSS,
-            darkweb_indirect=False,
-            force_ransomware_scan=True,
-            max_items=25,
-            extra_tags=["ot-it", "ot-gov", "official-gov", "twcert", "tw"],
-            title_prefix="🇹🇼 TWCERT",
-        )
     n_tvn = await collect_rss_layer(
         source_id="twcert_tvn_rss",
         layer_id="L2",
         name="TWCERT/CC TVN 漏洞公告 RSS",
         url=TWCERT_TVN_RSS,
         fallback_url=TWCERT_TVN_EN_RSS,
+        fallback_urls=[TWCERT_TVN_GNEWS_RSS],
         darkweb_indirect=False,
         force_ransomware_scan=True,
         max_items=25,
         extra_tags=["ot-it", "ot-gov", "official-gov", "twcert", "tw", "tvn"],
         title_prefix="🇹🇼 TWCERT TVN",
     )
-    if n_tvn == 0:
-        n_tvn = await collect_rss_layer(
-            source_id="twcert_tvn_rss",
-            layer_id="L2",
-            name="TWCERT/CC TVN 漏洞公告 RSS",
-            url=TWCERT_TVN_GNEWS_RSS,
-            darkweb_indirect=False,
-            force_ransomware_scan=True,
-            max_items=25,
-            extra_tags=["ot-it", "ot-gov", "official-gov", "twcert", "tw", "tvn"],
-            title_prefix="🇹🇼 TWCERT TVN",
-        )
     # Keep legacy source_id healthy for existing dashboards that still list it
     await _mark(
         "twcert_rss",
@@ -344,6 +369,12 @@ async def run_full_harvest() -> dict[str, Any]:
     results["finished_at"] = now_iso()
     results["layers"] = LAYERS
 
+    # Only sources attempted in this run; older rows linger in the cached DB.
+    results["sources"] = [
+        row
+        for row in await get_source_health()
+        if str(row.get("last_attempt") or "") >= results["started_at"]
+    ]
     metrics = build_harvest_metrics(results)
     results["metrics"] = metrics
     log_harvest_metrics(metrics)
