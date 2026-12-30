@@ -13,6 +13,7 @@ from test_lifecycle_and_review import row, store  # noqa: F401
 
 from backend.collectors import ransom
 from backend.collectors.ransom import _upsert_ransom_victim_item
+from backend.priority import match_tw_entities
 
 AMKOR_BLURB = (
     "amkor.com Amkor Technology (NASDAQ: AMKR) of Tempe, Arizona is an "
@@ -206,19 +207,80 @@ async def test_a_short_name_does_not_retire_a_longer_one(store, monkeypatch):
 
 # --- website and country ------------------------------------------------------
 
+def assert_marked_taiwan_only(item):
+    assert item["is_tw_industry"] is False
+    assert item["tw_entities"] == []
+    assert item["priority"] != "P0"
+    assert "tw-industry" not in item["tags"]
+    assert "🇹🇼 台灣｜🔐" in item["title"]
+    assert "🇹🇼 Taiwan｜🔐" in item["title_en"]
+    assert "電子／半導體" not in item["title"]
+
+
 @pytest.mark.asyncio
-async def test_a_taiwan_country_field_is_enough(store, monkeypatch):
-    """SPIL is on no watchlist alias; the tracker's country says Taiwan."""
+async def test_a_taiwan_country_alone_only_marks_taiwan(store, monkeypatch):
+    """On no watchlist by name or website: Taiwanese, not electronics/semi."""
     await store.init_db()
-    name = "Siliconware Precision Industries"
+    name = "Formosa Bakery"
     feeds(monkeypatch, [live_row(name, country="TW")], [look_row(name)])
     await ransom.dual_source_ransom_trackers()
 
+    assert_marked_taiwan_only((await store.query_intel(q=name))[0])
+    await store.init_db()
+    assert_marked_taiwan_only((await store.query_intel(q=name))[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "badge, badge_en, was_industry",
+    [
+        ("", "", 0),
+        ("🇹🇼 台灣電子／半導體｜", "🇹🇼 TW Electronics/Semi｜", 1),
+    ],
+    ids=["no-badge", "industry-badge"],
+)
+async def test_startup_marks_a_stored_taiwan_card(store, badge, badge_en, was_industry):
+    await store.init_db()
+    await store.upsert_intel(
+        row(
+            iid="bakery",
+            title=f"{badge}🔐 勒索受駭｜Formosa Bakery — claimed by play",
+            title_en=f"{badge_en}🔐 Ransom victim｜Formosa Bakery — claimed by play",
+            layer_id="L6",
+            verification="credible",
+            is_ransomware=1,
+            is_tw_industry=was_industry,
+            tags_json=json.dumps(["ransomware", "leak-site"]),
+            raw_json=json.dumps({"victim": "Formosa Bakery", "country": "TW"}),
+        )
+    )
+
+    await store.init_db()
     await store.init_db()
 
-    item = (await store.query_intel(q="Siliconware"))[0]
+    item = await card(store, "bakery")
+    assert_marked_taiwan_only(item)
+    assert item["title"].count("🇹🇼") == 1
+
+
+# --- SPIL ---------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Siliconware Precision Industries", "矽品精密工業股份有限公司"])
+async def test_spil_is_semiconductor_by_name(store, monkeypatch, name):
+    await store.init_db()
+    feeds(monkeypatch, [live_row(name)], [look_row(name)])
+    await ransom.dual_source_ransom_trackers()
+
+    item = (await store.query_intel(q=name[:4]))[0]
+    assert [e["key"] for e in item["tw_entities"]] == ["spil"]
     assert item["is_tw_industry"] is True
     assert item["priority"] == "P0"
+
+
+@pytest.mark.parametrize("text", ["多晶矽品質下降", "單晶矽品圓供應商", "矽品質檢測"])
+def test_silicon_wording_is_not_spil(text):
+    assert match_tw_entities(text) == []
 
 
 @pytest.mark.asyncio

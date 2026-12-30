@@ -347,7 +347,7 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
     Taiwan dashboard until they age out — unless startup re-derives the
     flags. Idempotent: a second pass sees the same enrich_flags output.
     """
-    from .collectors.ransom import victim_tw_identity
+    from .collectors.ransom import victim_tw_identity, with_tw_badge
     from .ops import explain_priority
     from .priority import assign_priority, enrich_flags
 
@@ -380,11 +380,12 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
         # A leak-site summary quotes the victim's blurb, which names other
         # companies, so these cards take their Taiwan identity from raw_json.
         listing = _parse_extras(raw_json)
-        if "leak-site" in _load_json_list(tags_json) and listing.get("victim"):
+        is_listing = bool(
+            "leak-site" in _load_json_list(tags_json) and listing.get("victim")
+        )
+        if is_listing:
             flags["is_tw_industry"], flags["tw_entities"] = victim_tw_identity(
-                listing["victim"],
-                listing.get("website") or "",
-                listing.get("country") or "",
+                listing["victim"], listing.get("website") or ""
             )
         new_tw = flags["tw_entities"]
         new_fin = flags["finance_entities"]
@@ -406,7 +407,24 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
             or _ents_key(old_fin) != _ents_key(new_fin)
             or _ents_key(old_ms) != _ents_key(new_ms)
         )
+        if is_listing:
+            country = listing.get("country") or ""
+            new_title = with_tw_badge(title, industry=bool(new_is_tw), country=country)
+            new_title_en = title_en and with_tw_badge(
+                title_en, industry=bool(new_is_tw), country=country, english=True
+            )
+        else:
+            new_title = title if new_is_tw else _without_tw_badge(title)
+            new_title_en = title_en if new_is_tw else _without_tw_badge(title_en)
+
         if not flags_changed:
+            # A country-only victim keeps its flags but may still need a badge.
+            if (new_title, new_title_en) != (title, title_en):
+                await db.execute(
+                    "UPDATE intel_items SET title=?, title_en=? WHERE id=?",
+                    (new_title, new_title_en, item_id),
+                )
+                fixed += 1
             continue
 
         tags = _load_json_list(tags_json)
@@ -473,8 +491,8 @@ async def _backfill_watchlist_flags(db: aiosqlite.Connection) -> int:
                 json.dumps(tags, ensure_ascii=False),
                 new_priority,
                 extras_out,
-                title if new_is_tw else _without_tw_badge(title),
-                title_en if new_is_tw else _without_tw_badge(title_en),
+                new_title,
+                new_title_en,
                 item_id,
             ),
         )

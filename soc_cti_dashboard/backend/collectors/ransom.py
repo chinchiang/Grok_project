@@ -259,17 +259,44 @@ def _ransom_match(
     )
 
 
+_TW_BADGE_RE = re.compile(
+    r"🇹🇼 (?:台灣電子／半導體|TW Electronics/Semi|台灣|Taiwan)｜"
+)
+
+
+def _is_taiwan_country(country: str) -> bool:
+    c = (country or "").strip().lower()
+    return c in ("tw", "twn") or "taiwan" in c
+
+
+def with_tw_badge(
+    title: str, *, industry: bool, country: str = "", english: bool = False
+) -> str:
+    """Put the one Taiwan badge a leak-site title should carry, before the 🔐.
+
+    Watchlist hits are electronics/semiconductor. A TW country field on its
+    own only says the victim is in Taiwan.
+    """
+    bare = _TW_BADGE_RE.sub("", title or "")
+    if industry:
+        label = "TW Electronics/Semi" if english else "台灣電子／半導體"
+    elif _is_taiwan_country(country):
+        label = "Taiwan" if english else "台灣"
+    else:
+        return bare
+    return bare.replace("🔐", f"🇹🇼 {label}｜🔐", 1)
+
+
 def victim_tw_identity(
-    victim: str, website: str = "", country: str = ""
+    victim: str, website: str = ""
 ) -> tuple[bool, list[dict[str, str]]]:
-    """Whether a leak-site victim is Taiwanese, and which watchlist names it is.
+    """Whether a victim is Taiwan electronics/semi, and which watchlist names.
 
     Never the description: leak sites pad it with the victim's customers and
     rivals, so naming TSMC there says nothing about who was hit.
     """
     entities = enrich_flags(victim, "", website, "")["tw_entities"]
-    c = (country or "").strip().lower()
-    return bool(entities) or c in ("tw", "twn") or "taiwan" in c, entities
+    return bool(entities), entities
 
 
 async def _upsert_ransom_victim_item(
@@ -294,7 +321,7 @@ async def _upsert_ransom_victim_item(
     blob_parts = [victim, group, description, country, website, activity]
     flags = enrich_flags(victim, " ".join(blob_parts), website, "")
     is_ransom = True  # victim listing from ransomware tracker
-    is_tw, tw_entities = victim_tw_identity(victim, website, country)
+    is_tw, tw_entities = victim_tw_identity(victim, website)
     flags = {**flags, "is_tw_industry": is_tw, "tw_entities": tw_entities}
     is_finance = flags["is_finance"]
     is_ms = flags["is_microsoft"]
@@ -347,9 +374,8 @@ async def _upsert_ransom_victim_item(
     title_core = f"{victim} — claimed by {group}"
     title_zh = f"🔐 勒索受駭｜{title_core}"
     title_en = f"🔐 Ransom victim｜{title_core}"
-    if is_tw:
-        title_zh = f"🇹🇼 台灣電子／半導體｜{title_zh}"
-        title_en = f"🇹🇼 TW Electronics/Semi｜{title_en}"
+    title_zh = with_tw_badge(title_zh, industry=is_tw, country=country)
+    title_en = with_tw_badge(title_en, industry=is_tw, country=country, english=True)
     if is_finance:
         title_zh = f"💰 金融相關｜{title_zh}"
         title_en = f"💰 Finance｜{title_en}"
