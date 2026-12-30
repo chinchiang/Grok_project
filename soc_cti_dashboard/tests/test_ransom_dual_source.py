@@ -129,9 +129,18 @@ def test_missing_dates_do_not_pass():
     assert _ransom_match(live(discovered=""), look(discovered="")) is None
 
 
-def test_short_generic_name_is_rejected():
-    """'ABC' style stubs must not dual-confirm on name path."""
-    assert _ransom_match(live(post_title="ABC"), look(post_title="ABC")) is None
+def test_short_names_that_are_only_similar_are_rejected():
+    """'ABC' style stubs never dual-confirm on similarity."""
+    assert _ransom_match(live(post_title="ABCD"), look(post_title="ABCE")) is None
+    assert _ransom_match(live(post_title="ABC"), look(post_title="ABCD")) is None
+
+
+def test_an_identical_short_name_passes_with_group_and_date():
+    assert _ransom_match(live(post_title="ABC"), look(post_title="abc Ltd.")) is not None
+    assert (
+        _ransom_match(live(post_title="ABC"), look(post_title="ABC", group_name="play"))
+        is None
+    )
 
 
 def test_unrelated_victims_do_not_match():
