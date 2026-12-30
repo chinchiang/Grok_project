@@ -263,6 +263,8 @@ async def health() -> dict[str, Any]:
                 "failure_rate": last.get("failure_rate"),
                 "steps_failed": last.get("steps_failed"),
                 "nested_feed_failures": last.get("nested_feed_failures"),
+                "fallback_feeds": last.get("fallback_feeds"),
+                "fallback_sources": last.get("fallback_sources"),
                 "items_collected": last.get("items_collected"),
                 "duration_sec": last.get("duration_sec"),
             }
@@ -284,6 +286,8 @@ async def api_kpis() -> dict[str, Any]:
             "failure_rate": last.get("failure_rate"),
             "steps_failed": last.get("steps_failed"),
             "nested_feed_failures": last.get("nested_feed_failures"),
+            "fallback_feeds": last.get("fallback_feeds"),
+            "fallback_sources": last.get("fallback_sources"),
             "items_collected": last.get("items_collected"),
             "duration_sec": last.get("duration_sec"),
             "finished_at": last.get("finished_at"),
